@@ -74,4 +74,9 @@ public class CacheStore {
 
         return succeeded[0];
     }
+
+    // package-private — for testing only. Returns raw entry including tombstones.
+    CacheEntry getRaw(String key) {
+        return store.get(key);
+    }
 }
