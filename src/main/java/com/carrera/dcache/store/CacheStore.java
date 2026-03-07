@@ -1,10 +1,15 @@
 package com.carrera.dcache.store;
 
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 
 @Component
@@ -12,21 +17,40 @@ import lombok.RequiredArgsConstructor;
 public class CacheStore {
 
     private final HybridDigitalClock clock;
-    private final ConcurrentHashMap<String, CacheEntry> store = new ConcurrentHashMap<>();
+    private Cache<String, CacheEntry> store;
+
+    @PostConstruct
+    void init() {
+        store = Caffeine.newBuilder()
+                .maximumSize(maxEntries)
+                .build();
+    }
+
+    @Value("${dcache.store.max-entries:100000}")
+    private long maxEntries = 100_000;
+
+    private volatile boolean rejectWrites = false;
+
+    public void setRejectWrites(boolean rejectWrites) {
+        this.rejectWrites = rejectWrites;
+    }
 
     public Optional<CacheEntry> get(String key) {
-        CacheEntry entry = store.get(key);
+        CacheEntry entry = store.getIfPresent(key);
         if (entry == null || entry.isDeleted()) {
             return Optional.empty();
         }
         if (entry.expiresAt() > 0 && System.currentTimeMillis() > entry.expiresAt()) {
-            store.remove(key);
+            store.invalidate(key);
             return Optional.empty();
         }
         return Optional.of(entry);
     }
 
     public CacheEntry put(String key, byte[] value, long ttl) {
+        if (rejectWrites) {
+            throw new IllegalStateException("Write rejected: memory pressure");
+        }
         long version = clock.tick();
         long now = System.currentTimeMillis();
         long expiresAt = ttl > 0 ? now + ttl : 0;
@@ -40,7 +64,7 @@ public class CacheStore {
     }
 
     public boolean delete(String key) {
-        CacheEntry entry = store.get(key);
+        CacheEntry entry = store.getIfPresent(key);
         long now = System.currentTimeMillis();
 
         if (entry == null) {
@@ -60,7 +84,7 @@ public class CacheStore {
     public boolean compareAndSet(String key, long expectedVersion, byte[] newValue, long ttl) {
         boolean[] succeeded = {false};
 
-        store.compute(key, (k, existing) -> {
+        store.asMap().compute(key, (k, existing) -> {
             if (existing == null || existing.isDeleted() || existing.version() != expectedVersion) {
                 return existing;
             }
@@ -77,6 +101,24 @@ public class CacheStore {
 
     // package-private — for testing only. Returns raw entry including tombstones.
     CacheEntry getRaw(String key) {
-        return store.get(key);
+        return store.getIfPresent(key);
+    }
+
+    // For TTLExpiryTask to call — removes expired entries from the map
+    public Set<String> keySet() {
+        return store.asMap().keySet();
+    }
+
+    public void removeIfExpired(String key) {
+        CacheEntry entry = store.getIfPresent(key);
+        if (entry != null && entry.expiresAt() > 0 && System.currentTimeMillis() > entry.expiresAt()) {
+            store.invalidate(key);
+        }
+    }
+
+    public void evictEntries(int count) {
+        store.policy().eviction().ifPresent(e ->
+            e.coldest(count).keySet().forEach(store::invalidate)
+        );
     }
 }

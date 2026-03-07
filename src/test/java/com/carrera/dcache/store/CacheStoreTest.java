@@ -15,6 +15,7 @@ public class CacheStoreTest {
     @BeforeEach
     void setUp() {
         cacheStore = new CacheStore(new HybridDigitalClock());
+        cacheStore.init();
     }
 
     @Test

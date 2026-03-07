@@ -68,7 +68,15 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
         if (!validateValue(value, responseObserver))           return;
         if (!validateTtl(ttlSeconds, responseObserver))        return;
 
-        CacheEntry entry = cacheStore.put(key, value, ttlSeconds * 1000);
+        CacheEntry entry;
+        try {
+            entry = cacheStore.put(key, value, ttlSeconds * 1000);
+        } catch (IllegalStateException e) {
+            responseObserver.onError(Status.RESOURCE_EXHAUSTED
+                    .withDescription("Server is under memory pressure, try again later")
+                    .asRuntimeException());
+            return;
+        }
 
         responseObserver.onNext(PutResponse.newBuilder()
                 .setVersion(entry.version())
