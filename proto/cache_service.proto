@@ -1,0 +1,60 @@
+syntax = "proto3";
+
+option java_package = "com.carrera.dcache.grpc.generated";
+option java_multiple_files = true;
+
+message GetRequest {
+    string key = 1;
+}
+
+message GetResponse {
+    bool found = 1;
+    bytes value = 2;
+    int64 version = 3;
+}
+
+message PutRequest {
+    string key = 1;
+    bytes value = 2;
+    int64 ttl_seconds = 3;
+}
+
+message PutResponse {
+    int64 version = 1;
+}
+
+message DeleteRequest {
+    string key = 1;
+}
+
+message DeleteResponse {
+    bool deleted = 1;
+}
+
+message GetBatchRequest {
+    repeated string keys = 1;
+}
+
+message GetBatchResponse {
+    map<string, GetResponse> results = 1;
+}
+
+message CASRequest {
+    string key              = 1;
+    int64  expected_version = 2;
+    bytes  new_value        = 3;
+    int64  ttl_seconds      = 4;
+}
+
+message CASResponse {
+    bool  success        = 1;
+    int64 actual_version = 2;
+}
+
+service CacheService {
+    rpc Get      (GetRequest)      returns (GetResponse);
+    rpc Put      (PutRequest)      returns (PutResponse);
+    rpc Delete   (DeleteRequest)   returns (DeleteResponse);
+    rpc GetBatch (GetBatchRequest) returns (GetBatchResponse);
+    rpc CAS      (CASRequest)      returns (CASResponse);
+}
