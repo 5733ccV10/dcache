@@ -7,7 +7,7 @@ services:
     environment:
       - DCACHE_NODE_ID=node-1
       - DCACHE_NODE_ADDRESS=node-1:7070   # container name, not localhost
-      - DCACHE_NODE_SEEDS=               # node-1 IS the seed, no seeds needed
+      - DCACHE_NODE_SEEDS=node-2:7070,node-3:7070   # on restart, re-join via peers
       - DCACHE_NODE_GOSSIP_PORT=7070
     networks:
       - dcache-network

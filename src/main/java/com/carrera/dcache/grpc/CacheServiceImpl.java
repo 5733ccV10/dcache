@@ -2,10 +2,8 @@ package com.carrera.dcache.grpc;
 
 import java.util.Optional;
 
-import org.springframework.beans.factory.annotation.Value;
-
-import com.carrera.dcache.cluster.ConsistentHashRing;
-import com.carrera.dcache.cluster.NodeClient;
+import com.carrera.dcache.cluster.ReplicationCoordinator;
+import com.carrera.dcache.cluster.ReplicationCoordinator.CASResult;
 import com.carrera.dcache.grpc.generated.CASRequest;
 import com.carrera.dcache.grpc.generated.CASResponse;
 import com.carrera.dcache.grpc.generated.CacheServiceGrpc;
@@ -15,21 +13,13 @@ import com.carrera.dcache.grpc.generated.GetBatchRequest;
 import com.carrera.dcache.grpc.generated.GetBatchResponse;
 import com.carrera.dcache.grpc.generated.GetRequest;
 import com.carrera.dcache.grpc.generated.GetResponse;
-import com.carrera.dcache.grpc.generated.InternalCASRequest;
-import com.carrera.dcache.grpc.generated.InternalCacheServiceGrpc;
-import com.carrera.dcache.grpc.generated.InternalDeleteRequest;
-import com.carrera.dcache.grpc.generated.InternalGetRequest;
-import com.carrera.dcache.grpc.generated.InternalPutRequest;
 import com.carrera.dcache.grpc.generated.PutRequest;
 import com.carrera.dcache.grpc.generated.PutResponse;
 import com.carrera.dcache.store.CacheEntry;
 import com.carrera.dcache.store.CacheStore;
 import com.google.protobuf.ByteString;
 
-import java.util.concurrent.TimeUnit;
-
 import io.grpc.Status;
-import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import lombok.RequiredArgsConstructor;
 import net.devh.boot.grpc.server.service.GrpcService;
@@ -43,11 +33,7 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
     private static final long MAX_TTL_SECONDS = 30L * 24 * 60 * 60; // 30 days
 
     private final CacheStore cacheStore;
-    private final ConsistentHashRing hashRing;
-    private final NodeClient nodeClient;
-
-    @Value("${dcache.node.id}")
-    private String nodeId;
+    private final ReplicationCoordinator replicationCoordinator;
 
     @Override
     public void get(GetRequest request, StreamObserver<GetResponse> responseObserver) {
@@ -55,46 +41,30 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
 
         if (!validateKey(key, responseObserver)) return;
 
-        // routing: find which node owns this key
-        String owner = hashRing.getNode(key);
-        if (owner != null && !owner.equals(nodeId)) {
-            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
-            if (stub != null) {
-                try {
-                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
-                            .get(InternalGetRequest.newBuilder().setKey(key).build());
-                    responseObserver.onNext(GetResponse.newBuilder()
-                            .setFound(fwd.getFound())
-                            .setValue(fwd.getValue())
-                            .setVersion(fwd.getVersion())
-                            .build());
-                    responseObserver.onCompleted();
-                } catch (StatusRuntimeException e) {
-                    responseObserver.onError(e);
-                }
-                return;
+        try {
+            Optional<CacheEntry> result = replicationCoordinator.replicatedGet(key);
+
+            GetResponse response;
+            if (result.isPresent()) {
+                CacheEntry entry = result.get();
+                response = GetResponse.newBuilder()
+                        .setFound(true)
+                        .setValue(ByteString.copyFrom(entry.value()))
+                        .setVersion(entry.version())
+                        .build();
+            } else {
+                response = GetResponse.newBuilder()
+                        .setFound(false)
+                        .build();
             }
-            // stub null = gossip lag, fall through to local
+
+            responseObserver.onNext(response);
+            responseObserver.onCompleted();
+        } catch (Exception e) {
+            responseObserver.onError(Status.UNAVAILABLE
+                    .withDescription("Replication read failed: " + e.getMessage())
+                    .asRuntimeException());
         }
-
-        Optional<CacheEntry> result = cacheStore.get(key);
-
-        GetResponse response;
-        if (result.isPresent()) {
-            CacheEntry entry = result.get();
-            response = GetResponse.newBuilder()
-                    .setFound(true)
-                    .setValue(ByteString.copyFrom(entry.value()))
-                    .setVersion(entry.version())
-                    .build();
-        } else {
-            response = GetResponse.newBuilder()
-                    .setFound(false)
-                    .build();
-        }
-
-        responseObserver.onNext(response);
-        responseObserver.onCompleted();
     }
 
     @Override
@@ -107,44 +77,22 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
         if (!validateValue(value, responseObserver))           return;
         if (!validateTtl(ttlSeconds, responseObserver))        return;
 
-        // routing: find which node owns this key
-        String owner = hashRing.getNode(key);
-        if (owner != null && !owner.equals(nodeId)) {
-            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
-            if (stub != null) {
-                try {
-                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
-                            .put(InternalPutRequest.newBuilder()
-                            .setKey(key)
-                            .setValue(request.getValue())
-                            .setTtlSeconds(ttlSeconds)
-                            .build());
-                    responseObserver.onNext(PutResponse.newBuilder()
-                            .setVersion(fwd.getVersion())
-                            .build());
-                    responseObserver.onCompleted();
-                } catch (StatusRuntimeException e) {
-                    responseObserver.onError(e);
-                }
-                return;
-            }
-            // stub null = gossip lag, fall through to local
-        }
-
-        CacheEntry entry;
         try {
-            entry = cacheStore.put(key, value, ttlSeconds * 1000);
+            CacheEntry entry = replicationCoordinator.replicatedPut(key, value, ttlSeconds);
+
+            responseObserver.onNext(PutResponse.newBuilder()
+                    .setVersion(entry.version())
+                    .build());
+            responseObserver.onCompleted();
+        } catch (ReplicationCoordinator.ReplicationException e) {
+            responseObserver.onError(Status.UNAVAILABLE
+                    .withDescription("Replication write failed: " + e.getMessage())
+                    .asRuntimeException());
         } catch (IllegalStateException e) {
             responseObserver.onError(Status.RESOURCE_EXHAUSTED
                     .withDescription("Server is under memory pressure, try again later")
                     .asRuntimeException());
-            return;
         }
-
-        responseObserver.onNext(PutResponse.newBuilder()
-                .setVersion(entry.version())
-                .build());
-        responseObserver.onCompleted();
     }
 
     @Override
@@ -153,36 +101,23 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
 
         if (!validateKey(key, responseObserver)) return;
 
-        // routing: find which node owns this key
-        String owner = hashRing.getNode(key);
-        if (owner != null && !owner.equals(nodeId)) {
-            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
-            if (stub != null) {
-                try {
-                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
-                            .delete(InternalDeleteRequest.newBuilder().setKey(key).build());
-                    responseObserver.onNext(DeleteResponse.newBuilder()
-                            .setDeleted(fwd.getDeleted())
-                            .build());
-                    responseObserver.onCompleted();
-                } catch (StatusRuntimeException e) {
-                    responseObserver.onError(e);
-                }
-                return;
-            }
-            // stub null = gossip lag, fall through to local
+        try {
+            boolean deleted = replicationCoordinator.replicatedDelete(key);
+
+            responseObserver.onNext(DeleteResponse.newBuilder()
+                    .setDeleted(deleted)
+                    .build());
+            responseObserver.onCompleted();
+        } catch (Exception e) {
+            responseObserver.onError(Status.UNAVAILABLE
+                    .withDescription("Replication delete failed: " + e.getMessage())
+                    .asRuntimeException());
         }
-
-        boolean deleted = cacheStore.delete(key);
-
-        responseObserver.onNext(DeleteResponse.newBuilder()
-                .setDeleted(deleted)
-                .build());
-        responseObserver.onCompleted();
     }
 
     @Override
     public void getBatch(GetBatchRequest request, StreamObserver<GetBatchResponse> responseObserver) {
+        // getBatch uses local-only reads for now (GAP-002: routing deferred)
         GetBatchResponse.Builder responseBuilder = GetBatchResponse.newBuilder();
 
         for (String key : request.getKeysList()) {
@@ -218,44 +153,19 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
         if (!validateValue(newValue, responseObserver)) return;
         if (!validateTtl(ttlSeconds, responseObserver)) return;
 
-        // routing: find which node owns this key
-        String owner = hashRing.getNode(key);
-        if (owner != null && !owner.equals(nodeId)) {
-            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
-            if (stub != null) {
-                try {
-                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
-                            .cAS(InternalCASRequest.newBuilder()
-                            .setKey(key)
-                            .setExpectedVersion(expectedVersion)
-                            .setNewValue(request.getNewValue())
-                            .setTtlSeconds(ttlSeconds)
-                            .build());
-                    responseObserver.onNext(CASResponse.newBuilder()
-                            .setSuccess(fwd.getSuccess())
-                            .setActualVersion(fwd.getActualVersion())
-                            .build());
-                    responseObserver.onCompleted();
-                } catch (StatusRuntimeException e) {
-                    responseObserver.onError(e);
-                }
-                return;
-            }
-            // stub null = gossip lag, fall through to local
+        try {
+            CASResult result = replicationCoordinator.replicatedCAS(key, expectedVersion, newValue, ttlSeconds);
+
+            responseObserver.onNext(CASResponse.newBuilder()
+                    .setSuccess(result.success())
+                    .setActualVersion(result.actualVersion())
+                    .build());
+            responseObserver.onCompleted();
+        } catch (Exception e) {
+            responseObserver.onError(Status.UNAVAILABLE
+                    .withDescription("Replication CAS failed: " + e.getMessage())
+                    .asRuntimeException());
         }
-
-        boolean success = cacheStore.compareAndSet(key, expectedVersion, newValue, ttlSeconds * 1000);
-
-        // read back the actual version so the caller knows what's there on failure
-        long actualVersion = cacheStore.get(key)
-                .map(CacheEntry::version)
-                .orElse(0L);
-
-        responseObserver.onNext(CASResponse.newBuilder()
-                .setSuccess(success)
-                .setActualVersion(actualVersion)
-                .build());
-        responseObserver.onCompleted();
     }
 
     private boolean validateKey(String key, StreamObserver<?> observer) {

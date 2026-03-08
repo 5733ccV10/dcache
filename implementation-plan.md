@@ -1135,3 +1135,26 @@ This section tracks confirmed bugs, missing features, and deferred work discover
 - **Impact:** In a real deployment, any process on the Docker network can call internal RPCs directly, bypassing client-facing validation.
 - **Planned fix:** Add mTLS with self-signed certs when hardening for production (Phase 18 of implementation plan).
 
+**GAP-008: Replicated PUT generates independent versions on each node**
+- **File:** `src/main/java/com/carrera/dcache/cluster/ReplicationCoordinator.java`
+- **Problem:** Each node in the preference list calls `CacheStore.put()` independently, which generates its own HLC version via `clock.tick()`. This means the same key-value pair has a different version on each replica.
+- **Impact:** On a quorum read (R=2), the "highest version" tiebreaker is arbitrary — it picks whichever node's HLC tick was higher, not necessarily the coordinator's. This is functionally correct (the value is the same on all replicas), but makes version tracking inconsistent across nodes. A client doing CAS after a read may see different versions depending on which R nodes respond.
+- **Planned fix:** Have the coordinator generate the version once and pass it as a field in the InternalPut request. Requires adding a `version` field to `InternalPutRequest` proto and a new `putWithVersion(key, value, version, ttl)` method in `CacheStore` that accepts a pre-computed version. Deferred to avoid proto changes in Phase 8.
+
+**GAP-009: `getPreferenceList` is not thread-safe with concurrent ring mutations**
+- **File:** `src/main/java/com/carrera/dcache/cluster/ConsistentHashRing.java`
+- **Problem:** `getPreferenceList` iterates the `TreeMap` using `tailMap` and then `entrySet`. If `addNode` or `removeNode` modifies the ring concurrently, the iterator may throw `ConcurrentModificationException` or return inconsistent results.
+- **Impact:** During topology changes (gossip-driven node join/leave), concurrent reads and writes through the ring may fail with exceptions.
+- **Planned fix:** Either wrap ring access in a `ReadWriteLock` (reads are frequent, writes are rare) or switch to a `ConcurrentSkipListMap`. Deferred because topology changes are infrequent in a stable cluster.
+
+**GAP-010: Delete tombstones are not LWW-merged on replicas**
+- **File:** `src/main/java/com/carrera/dcache/grpc/InternalCacheServiceImpl.java`
+- **Problem:** When a coordinator replicates a delete, `InternalCacheServiceImpl.delete()` calls `cacheStore.delete()` blindly. This creates a new tombstone with a freshly ticked HLC version on the replica. If a later write arrives on the replica (concurrent with the delete replication), the tombstone could overwrite the newer write.
+- **Impact:** In concurrent write+delete scenarios, data races on replicas can incorrectly resurrect or silently delete values that should survive.
+- **Planned fix:** The coordinator should generate the tombstone version once and pass it in `InternalDeleteRequest` (add a `version` field), similar to the PUT fix in Phase 8. Replicas call `deleteIfOlderVersion(key, tombstoneVersion)` which atomically applies the tombstone only if `tombstoneVersion > existing.version`.
+
+**GAP-011: CAS partial write — local success without quorum**
+- **File:** `src/main/java/com/carrera/dcache/cluster/ReplicationCoordinator.java`
+- **Problem:** When the coordinator's local CAS succeeds but replication to W-1 nodes times out or fails, `replicatedCAS` returns success to the client (logged as a warning). The local store has the new value, but W was not reached. A subsequent quorum read might not see the write if the coordinator is unreachable.
+- **Impact:** The CAS atomicity guarantee is weakened — the client believes CAS succeeded, but the value may not survive a coordinator failure.
+- **Planned fix:** Return failure to the client when CAS replication cannot reach W-1. Accept the partial local write as a data inconsistency that anti-entropy (Phase 14) will repair. This removes false success from the client's perspective at the cost of a client-visible failure on an already-committed local write.

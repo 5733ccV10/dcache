@@ -38,11 +38,26 @@ public class InternalCacheServiceImpl extends InternalCacheServiceGrpc.InternalC
     @Override
     public void put(InternalPutRequest request, StreamObserver<InternalPutResponse> responseObserver) {
         try {
-            CacheEntry entry = cacheStore.put(
-                    request.getKey(),
-                    request.getValue().toByteArray(),
-                    request.getTtlSeconds() * 1000
-            );
+            CacheEntry entry;
+            long incomingVersion = request.getVersion();
+            if (incomingVersion > 0) {
+                // Coordinator sent a canonical version — apply LWW: only overwrite if newer.
+                // This prevents out-of-order replication packets from clobbering newer data.
+                entry = cacheStore.putIfNewer(
+                        request.getKey(),
+                        request.getValue().toByteArray(),
+                        incomingVersion,
+                        request.getTtlSeconds() * 1000
+                );
+            } else {
+                // version == 0: old routing path (Phase 7 direct forward, no replication).
+                // Generate a new version locally — safe because this is a non-replicated write.
+                entry = cacheStore.put(
+                        request.getKey(),
+                        request.getValue().toByteArray(),
+                        request.getTtlSeconds() * 1000
+                );
+            }
             responseObserver.onNext(InternalPutResponse.newBuilder()
                     .setVersion(entry.version())
                     .build());

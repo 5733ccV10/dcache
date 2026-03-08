@@ -50,6 +50,15 @@ public class CacheStore {
         return Optional.of(entry);
     }
 
+    /**
+     * Generate a new version without writing anything.
+     * Used by ReplicationCoordinator to create a single canonical version
+     * before fanning out a write to all replicas.
+     */
+    public long generateVersion() {
+        return clock.tick();
+    }
+
     public CacheEntry put(String key, byte[] value, long ttl) {
         if (rejectWrites) {
             throw new IllegalStateException("Write rejected: memory pressure");
@@ -64,6 +73,53 @@ public class CacheStore {
 
         store.put(key, newEntry);
         return newEntry;
+    }
+
+    /**
+     * Write with an explicit pre-generated version (no new clock tick).
+     * Used by the coordinator for its own local write when a canonical version
+     * was already generated via generateVersion().
+     */
+    public CacheEntry putWithVersion(String key, byte[] value, long version, long ttl) {
+        if (rejectWrites) {
+            throw new IllegalStateException("Write rejected: memory pressure");
+        }
+        long now = System.currentTimeMillis();
+        long expiresAt = ttl > 0 ? now + ttl : 0;
+
+        CacheEntry newEntry = new CacheEntry(
+                key, value, version, now, expiresAt, nodeId, false
+        );
+
+        store.put(key, newEntry);
+        return newEntry;
+    }
+
+    /**
+     * LWW merge: write only if the incoming version is strictly newer than
+     * what is currently stored.  Uses compute() for atomicity.
+     * Used by replicas when receiving a replicated PUT.
+     */
+    public CacheEntry putIfNewer(String key, byte[] value, long version, long ttl) {
+        if (rejectWrites) {
+            throw new IllegalStateException("Write rejected: memory pressure");
+        }
+        long now = System.currentTimeMillis();
+        long expiresAt = ttl > 0 ? now + ttl : 0;
+
+        CacheEntry incoming = new CacheEntry(
+                key, value, version, now, expiresAt, nodeId, false
+        );
+
+        store.asMap().compute(key, (k, existing) -> {
+            if (existing == null || version > existing.version()) {
+                return incoming;
+            }
+            return existing; // existing is newer or equal — keep it
+        });
+
+        // Return the authoritative incoming entry so callers can read back the version
+        return incoming;
     }
 
     public boolean delete(String key) {
