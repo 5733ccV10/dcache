@@ -18,3 +18,4 @@ dcache:
     address: localhost:7070
     seeds: ""
     gossip-port: 7070
+    internal-grpc-port: 7071

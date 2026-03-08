@@ -28,6 +28,7 @@ import lombok.extern.slf4j.Slf4j;
 public class GossipManager {
 
     private final ConsistentHashRing hashRing;
+    private final NodeClient nodeClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Value("${dcache.node.id}")
@@ -105,6 +106,7 @@ public class GossipManager {
                         entry.heartbeat(), entry.timestamp()
                 ));
                 hashRing.removeNode(id);
+                nodeClient.removeNode(id);
             }
         });
     }
@@ -157,6 +159,7 @@ public class GossipManager {
                     membership.put(id, remoteEntry);
                     if (remoteEntry.state() == NodeState.ALIVE) {
                         hashRing.addNode(id);
+                        nodeClient.addNode(id, remoteEntry.address());
                     }
                 } else if (localEntry.state() == NodeState.DEAD
                         && remoteEntry.state() == NodeState.ALIVE) {
@@ -167,6 +170,8 @@ public class GossipManager {
                             remoteEntry.heartbeat(), System.currentTimeMillis()
                     ));
                     hashRing.addNode(id);
+                    nodeClient.removeNode(id);  // close stale channel from before restart
+                    nodeClient.addNode(id, remoteEntry.address());
                 } else if (remoteEntry.heartbeat() > localEntry.heartbeat()) {
                     // their info is fresher — update
                     membership.put(id, new MembershipEntry(
