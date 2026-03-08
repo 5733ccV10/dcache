@@ -1,7 +1,11 @@
 package com.carrera.dcache.cluster;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map.Entry;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -45,6 +49,50 @@ public class ConsistentHashRing {
         }
 
         return v_node.getValue();
+    }
+
+    /**
+     * Returns the preference list for the given key: the N distinct physical
+     * nodes responsible for storing replicas, in clockwise order from the
+     * key's hash position.
+     *
+     * Walks the ring clockwise, skipping duplicate physical nodes (from
+     * virtual nodes), and wraps around. If the cluster has fewer physical
+     * nodes than n, returns however many exist.
+     */
+    public List<String> getPreferenceList(String key, int n) {
+        List<String> preferenceList = new ArrayList<>();
+        if (ring.isEmpty()) {
+            return preferenceList;
+        }
+
+        Set<String> seen = new HashSet<>();
+        long position = hash(key);
+
+        // Walk clockwise from the key's position (tailMap gives entries >= position)
+        for (Entry<Long, String> entry : ring.tailMap(position, true).entrySet()) {
+            if (seen.add(entry.getValue())) {
+                preferenceList.add(entry.getValue());
+                if (preferenceList.size() == n) return preferenceList;
+            }
+        }
+
+        // Wrap around: walk from the start of the ring
+        for (Entry<Long, String> entry : ring.entrySet()) {
+            if (seen.add(entry.getValue())) {
+                preferenceList.add(entry.getValue());
+                if (preferenceList.size() == n) return preferenceList;
+            }
+        }
+
+        return preferenceList;
+    }
+
+    /**
+     * Returns the number of distinct physical nodes currently in the ring.
+     */
+    public int getPhysicalNodeCount() {
+        return (int) ring.values().stream().distinct().count();
     }
 
     public long getRingVersion() {

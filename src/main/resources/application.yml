@@ -19,3 +19,7 @@ dcache:
     seeds: ""
     gossip-port: 7070
     internal-grpc-port: 7071
+  replication:
+    n: 3
+    w: 2
+    r: 2

@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import com.carrera.dcache.cluster.ConsistentHashRing;
 import com.carrera.dcache.cluster.NodeClient;
+import com.carrera.dcache.cluster.ReplicationCoordinator;
 import com.carrera.dcache.grpc.generated.DeleteRequest;
 import com.carrera.dcache.grpc.generated.DeleteResponse;
 import com.carrera.dcache.grpc.generated.GetRequest;
@@ -31,8 +32,10 @@ class CacheServiceImplTest {
     void setUp() {
         CacheStore store = new CacheStore(new HybridDigitalClock());
         store.init();
-        // ring is empty in unit tests — routing falls through to local store
-        service = new CacheServiceImpl(store, new ConsistentHashRing(), new NodeClient());
+        ConsistentHashRing ring = new ConsistentHashRing();
+        NodeClient nodeClient = new NodeClient();
+        ReplicationCoordinator coordinator = new ReplicationCoordinator(ring, nodeClient, store);
+        service = new CacheServiceImpl(store, coordinator);
     }
 
     // ---- Empty key --------------------------------------------------------
