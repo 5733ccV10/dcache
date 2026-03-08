@@ -20,7 +20,7 @@ public class CacheStore {
     private Cache<String, CacheEntry> store;
 
     @PostConstruct
-    void init() {
+    public void init() {
         store = Caffeine.newBuilder()
                 .maximumSize(maxEntries)
                 .build();
@@ -28,6 +28,9 @@ public class CacheStore {
 
     @Value("${dcache.store.max-entries:100000}")
     private long maxEntries = 100_000;
+
+    @Value("${dcache.node.id:node-1}")
+    private String nodeId;
 
     private volatile boolean rejectWrites = false;
 
@@ -56,7 +59,7 @@ public class CacheStore {
         long expiresAt = ttl > 0 ? now + ttl : 0;
 
         CacheEntry newEntry = new CacheEntry(
-                key, value, version, now, expiresAt, "node1", false
+                key, value, version, now, expiresAt, nodeId, false
         );
 
         store.put(key, newEntry);

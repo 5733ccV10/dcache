@@ -2,6 +2,10 @@ package com.carrera.dcache.grpc;
 
 import java.util.Optional;
 
+import org.springframework.beans.factory.annotation.Value;
+
+import com.carrera.dcache.cluster.ConsistentHashRing;
+import com.carrera.dcache.cluster.NodeClient;
 import com.carrera.dcache.grpc.generated.CASRequest;
 import com.carrera.dcache.grpc.generated.CASResponse;
 import com.carrera.dcache.grpc.generated.CacheServiceGrpc;
@@ -11,13 +15,21 @@ import com.carrera.dcache.grpc.generated.GetBatchRequest;
 import com.carrera.dcache.grpc.generated.GetBatchResponse;
 import com.carrera.dcache.grpc.generated.GetRequest;
 import com.carrera.dcache.grpc.generated.GetResponse;
+import com.carrera.dcache.grpc.generated.InternalCASRequest;
+import com.carrera.dcache.grpc.generated.InternalCacheServiceGrpc;
+import com.carrera.dcache.grpc.generated.InternalDeleteRequest;
+import com.carrera.dcache.grpc.generated.InternalGetRequest;
+import com.carrera.dcache.grpc.generated.InternalPutRequest;
 import com.carrera.dcache.grpc.generated.PutRequest;
 import com.carrera.dcache.grpc.generated.PutResponse;
 import com.carrera.dcache.store.CacheEntry;
 import com.carrera.dcache.store.CacheStore;
 import com.google.protobuf.ByteString;
 
+import java.util.concurrent.TimeUnit;
+
 import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import io.grpc.stub.StreamObserver;
 import lombok.RequiredArgsConstructor;
 import net.devh.boot.grpc.server.service.GrpcService;
@@ -31,12 +43,39 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
     private static final long MAX_TTL_SECONDS = 30L * 24 * 60 * 60; // 30 days
 
     private final CacheStore cacheStore;
+    private final ConsistentHashRing hashRing;
+    private final NodeClient nodeClient;
+
+    @Value("${dcache.node.id}")
+    private String nodeId;
 
     @Override
     public void get(GetRequest request, StreamObserver<GetResponse> responseObserver) {
         String key = request.getKey();
 
         if (!validateKey(key, responseObserver)) return;
+
+        // routing: find which node owns this key
+        String owner = hashRing.getNode(key);
+        if (owner != null && !owner.equals(nodeId)) {
+            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
+            if (stub != null) {
+                try {
+                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
+                            .get(InternalGetRequest.newBuilder().setKey(key).build());
+                    responseObserver.onNext(GetResponse.newBuilder()
+                            .setFound(fwd.getFound())
+                            .setValue(fwd.getValue())
+                            .setVersion(fwd.getVersion())
+                            .build());
+                    responseObserver.onCompleted();
+                } catch (StatusRuntimeException e) {
+                    responseObserver.onError(e);
+                }
+                return;
+            }
+            // stub null = gossip lag, fall through to local
+        }
 
         Optional<CacheEntry> result = cacheStore.get(key);
 
@@ -68,6 +107,30 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
         if (!validateValue(value, responseObserver))           return;
         if (!validateTtl(ttlSeconds, responseObserver))        return;
 
+        // routing: find which node owns this key
+        String owner = hashRing.getNode(key);
+        if (owner != null && !owner.equals(nodeId)) {
+            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
+            if (stub != null) {
+                try {
+                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
+                            .put(InternalPutRequest.newBuilder()
+                            .setKey(key)
+                            .setValue(request.getValue())
+                            .setTtlSeconds(ttlSeconds)
+                            .build());
+                    responseObserver.onNext(PutResponse.newBuilder()
+                            .setVersion(fwd.getVersion())
+                            .build());
+                    responseObserver.onCompleted();
+                } catch (StatusRuntimeException e) {
+                    responseObserver.onError(e);
+                }
+                return;
+            }
+            // stub null = gossip lag, fall through to local
+        }
+
         CacheEntry entry;
         try {
             entry = cacheStore.put(key, value, ttlSeconds * 1000);
@@ -89,6 +152,26 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
         String key = request.getKey();
 
         if (!validateKey(key, responseObserver)) return;
+
+        // routing: find which node owns this key
+        String owner = hashRing.getNode(key);
+        if (owner != null && !owner.equals(nodeId)) {
+            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
+            if (stub != null) {
+                try {
+                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
+                            .delete(InternalDeleteRequest.newBuilder().setKey(key).build());
+                    responseObserver.onNext(DeleteResponse.newBuilder()
+                            .setDeleted(fwd.getDeleted())
+                            .build());
+                    responseObserver.onCompleted();
+                } catch (StatusRuntimeException e) {
+                    responseObserver.onError(e);
+                }
+                return;
+            }
+            // stub null = gossip lag, fall through to local
+        }
 
         boolean deleted = cacheStore.delete(key);
 
@@ -134,6 +217,32 @@ public class CacheServiceImpl extends CacheServiceGrpc.CacheServiceImplBase {
         if (!validateKey(key, responseObserver))        return;
         if (!validateValue(newValue, responseObserver)) return;
         if (!validateTtl(ttlSeconds, responseObserver)) return;
+
+        // routing: find which node owns this key
+        String owner = hashRing.getNode(key);
+        if (owner != null && !owner.equals(nodeId)) {
+            InternalCacheServiceGrpc.InternalCacheServiceBlockingStub stub = nodeClient.getStub(owner);
+            if (stub != null) {
+                try {
+                    var fwd = stub.withDeadlineAfter(2, TimeUnit.SECONDS)
+                            .cAS(InternalCASRequest.newBuilder()
+                            .setKey(key)
+                            .setExpectedVersion(expectedVersion)
+                            .setNewValue(request.getNewValue())
+                            .setTtlSeconds(ttlSeconds)
+                            .build());
+                    responseObserver.onNext(CASResponse.newBuilder()
+                            .setSuccess(fwd.getSuccess())
+                            .setActualVersion(fwd.getActualVersion())
+                            .build());
+                    responseObserver.onCompleted();
+                } catch (StatusRuntimeException e) {
+                    responseObserver.onError(e);
+                }
+                return;
+            }
+            // stub null = gossip lag, fall through to local
+        }
 
         boolean success = cacheStore.compareAndSet(key, expectedVersion, newValue, ttlSeconds * 1000);
 

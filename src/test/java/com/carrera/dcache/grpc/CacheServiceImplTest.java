@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import com.carrera.dcache.cluster.ConsistentHashRing;
+import com.carrera.dcache.cluster.NodeClient;
 import com.carrera.dcache.grpc.generated.DeleteRequest;
 import com.carrera.dcache.grpc.generated.DeleteResponse;
 import com.carrera.dcache.grpc.generated.GetRequest;
@@ -28,7 +30,9 @@ class CacheServiceImplTest {
     @BeforeEach
     void setUp() {
         CacheStore store = new CacheStore(new HybridDigitalClock());
-        service = new CacheServiceImpl(store);
+        store.init();
+        // ring is empty in unit tests — routing falls through to local store
+        service = new CacheServiceImpl(store, new ConsistentHashRing(), new NodeClient());
     }
 
     // ---- Empty key --------------------------------------------------------

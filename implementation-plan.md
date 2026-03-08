@@ -1077,3 +1077,61 @@ If you want a demo-worthy project in ~5 months instead of 10, build phases 0–1
 - Integration tests proving it works ✓
 
 You can then discuss phases 13–18 in interviews as "designed but deprioritized" — having the design doc shows you understand the concepts even if you didn't implement every one.
+
+---
+
+## Known Gaps & Technical Debt
+
+This section tracks confirmed bugs, missing features, and deferred work discovered during implementation. Update this as new gaps are found or existing ones are fixed.
+
+---
+
+### 🔴 Bugs (incorrect behavior)
+
+**GAP-001: `CacheStore.put()` hardcodes `"node1"` as nodeId** ✅ FIXED 2026-03-08
+- **File:** `src/main/java/com/carrera/dcache/store/CacheStore.java`
+- **Problem:** Every `CacheEntry` is created with `nodeId = "node1"` regardless of which node is running. The actual node ID from `dcache.node.id` config is never injected into `CacheStore`.
+- **Impact:** Anti-entropy sync (Phase 9) uses `nodeId` on entries to identify origin. All entries will appear to come from `"node1"`, making origin tracking useless.
+- **Fix:** Inject `@Value("${dcache.node.id}")` into `CacheStore` and use it when constructing `CacheEntry`.
+
+**GAP-002: `getBatch` has no routing**
+- **File:** `src/main/java/com/carrera/dcache/grpc/CacheServiceImpl.java`
+- **Problem:** `getBatch` iterates all requested keys and reads them from local store only. Keys owned by other nodes return `found: false` silently.
+- **Impact:** `BatchGet` across a multi-node cluster returns incorrect results for keys not owned by the receiving node.
+- **Fix:** For each key in the batch, check the ring and either read locally or forward to the owning node. Since keys may span multiple nodes, this requires grouping keys by owner and making parallel internal calls — more complex than single-key routing. Deferred until after replication is stable.
+
+---
+
+### 🟡 Reliability gaps (correct but fragile)
+
+**GAP-003: No timeout on forwarded internal gRPC calls** ✅ FIXED 2026-03-08
+- **File:** `src/main/java/com/carrera/dcache/cluster/NodeClient.java`, `CacheServiceImpl.java`
+- **Problem:** When a request is forwarded to a peer node, there is no deadline set on the gRPC call. If the peer is down but gossip hasn't declared it DEAD yet (takes 10–40 seconds), the forwarding call blocks indefinitely and the client hangs.
+- **Impact:** During the 10–40s window after a node dies but before gossip marks it DEAD, any request routed to that node will time out the client.
+- **Fix:** Add `.withDeadlineAfter(2, TimeUnit.SECONDS)` to all stub calls in `CacheServiceImpl`. Return `UNAVAILABLE` to the client on timeout.
+
+**GAP-004: `NodeClient.addNode()` does not reconnect on node restart** ✅ FIXED 2026-03-08
+- **File:** `src/main/java/com/carrera/dcache/cluster/NodeClient.java`
+- **Problem:** `addNode()` is a no-op if a stub already exists for a nodeId (`if (stubs.containsKey(nodeId)) return`). When a node restarts, gossip fires the "node restarted" path in `GossipManager.handleIncomingGossip()` which calls `nodeClient.addNode()` — but this is silently ignored. The old dead channel remains.
+- **Impact:** After a node restarts, requests forwarded to it will fail until the channel is replaced.
+- **Fix:** In `GossipManager.handleIncomingGossip()`, call `nodeClient.removeNode(id)` before `nodeClient.addNode(id, ...)` on the restart path (DEAD → ALIVE transition).
+
+---
+
+### 🔵 Deferred design decisions
+
+**GAP-005: `ringVersion` is never broadcast**
+- **File:** `src/main/java/com/carrera/dcache/cluster/ConsistentHashRing.java`
+- **Problem:** Each node maintains a local `ringVersion` counter that increments on every topology change. This version is never included in gRPC responses or gossip messages, so nodes cannot detect when their ring view diverges from a peer's.
+- **Impact:** During topology flux (node join/leave), two nodes may briefly disagree on key ownership with no way to detect it. Forwarded writes may land on the wrong node.
+- **Planned fix:** Include `ring_version` in all gRPC responses (Phase 7 of implementation plan). Client SDK can detect staleness; coordinator can delay forwarding if versions diverge.
+
+**GAP-006: `getBatch` routing complexity**
+- See GAP-002. Full fix requires grouping keys by owner node, making parallel internal gRPC calls per node group, and merging results. Design this properly when implementing Phase 8 replication since the preference list logic is similar.
+
+**GAP-007: No TLS on internal gRPC (port 7071)**
+- **File:** `src/main/java/com/carrera/dcache/cluster/NodeClient.java`, `InternalGrpcServer.java`
+- **Problem:** Internal node-to-node gRPC uses `usePlaintext()` — no encryption or mutual authentication.
+- **Impact:** In a real deployment, any process on the Docker network can call internal RPCs directly, bypassing client-facing validation.
+- **Planned fix:** Add mTLS with self-signed certs when hardening for production (Phase 18 of implementation plan).
+
