@@ -13,3 +13,8 @@ grpc:
 dcache:
   store:
     max-entries: 100000
+  node:
+    id: node-1
+    address: localhost:7070
+    seeds: ""
+    gossip-port: 7070
