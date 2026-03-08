@@ -17,6 +17,8 @@ public class TTLExpiryTask {
         Set<String> keys = cacheStore.keySet();
         Object[] keyArray = keys.toArray();
 
+        if (keyArray.length == 0) return;
+
         int sampleSize = Math.max(1, keyArray.length / 5);
         
         for (int i = 0; i < sampleSize; i++) {
